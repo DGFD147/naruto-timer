@@ -2,7 +2,7 @@
 
 安卓自用版，支持 Android 8.0 及以上。默认按 iQOO Z9 Turbo+ 的横屏练习场录屏校准，左侧为 1P，右侧为 2P。只识别四格奥义点布局；其他布局、角色技能或特殊模式可能造成误判。使用前请确认游戏规则允许。
 
-参与开发请先看 [协作指南](CONTRIBUTING.md)。`main` 保存稳定版本，日常改动通过 Pull Request 合并到 `dev`。GitHub Actions 构建成功后，可从对应运行的 Artifacts 下载调试 APK，签名与本地自用包不同。
+参与开发请先看 [协作指南](CONTRIBUTING.md)。`master` 保存稳定版本，日常改动通过 Pull Request 合并到 `dev-cmh`。GitHub Actions 构建成功后，可从对应运行的 Artifacts 下载调试 APK，签名与本地自用包不同。
 
 ## 安装与使用
 
