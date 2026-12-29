@@ -1,0 +1,14 @@
+.tools/
+.gradle/
+.kotlin/
+.idea/
+build/
+local.properties
+*.apk
+*.mp4
+*.jks
+*.keystore
+/naruto-timer-source.zip
+*.apk.idsig
+.env
+key.properties
