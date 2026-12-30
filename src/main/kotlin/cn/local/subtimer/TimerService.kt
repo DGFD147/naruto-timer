@@ -165,7 +165,9 @@ class TimerService : Service() {
     }
 
     private fun sampleFrames(source: ImageReader, slots: Array<Slots>, seconds: Int, session: Int) {
-        // 只分析最新帧；所有图像都在采样线程关闭，主线程只接收点数和单调时间。
+        // 每次重建采集都重新判断转场，校准和竖屏暂停时间不计入点槽消失时长。
+        val round = RoundSampler(timers, seconds)
+        // 只分析最新帧；所有图像都在采样线程关闭，主线程只接收点槽读数和单调时间。
         source.setOnImageAvailableListener(object : ImageReader.OnImageAvailableListener {
             private var nextSample = 0L
             override fun onImageAvailable(reader: ImageReader) {
@@ -176,14 +178,13 @@ class TimerService : Service() {
                         // 保留相邻帧的时间余量，避免在 60 Hz 下每次都多等一帧。
                         nextSample = if (now - nextSample >= 66L) now + 66L else nextSample + 66L
                         val plane = image.planes[0]
-                        fun points(i: Int) = detector.read(plane.buffer, image.width, image.height,
+                        fun row(i: Int) = detector.readRow(plane.buffer, image.width, image.height,
                             plane.rowStride, plane.pixelStride, i, slots[i])
-                        val left = points(0)
-                        val right = points(1)
+                        val left = row(0)
+                        val right = row(1)
                         main.post {
                             if (generation != session) return@post
-                            timers[0].sample(left, now, seconds)
-                            timers[1].sample(right, now, seconds)
+                            round.sample(left, right, now)
                             overlay.refresh()
                         }
                     }
