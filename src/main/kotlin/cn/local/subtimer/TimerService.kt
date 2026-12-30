@@ -169,7 +169,9 @@ class TimerService : Service() {
             val hint = if (layout.auto[i]) timers[i].slots ?: layout.slots[i] else layout.slots[i]
             SlotTracker(i, hint, layout.auto[i])
         }
-        // 只分析最新帧；所有图像都在采样线程关闭，主线程只接收读数和单调时间。
+        // 每次重建采集都重新判断转场，校准和竖屏暂停时间不计入点槽消失时长。
+        val round = RoundSampler(timers, seconds)
+        // 只分析最新帧；所有图像都在采样线程关闭，主线程只接收点槽读数和单调时间。
         source.setOnImageAvailableListener(object : ImageReader.OnImageAvailableListener {
             private var nextSample = 0L
             override fun onImageAvailable(reader: ImageReader) {
@@ -184,10 +186,10 @@ class TimerService : Service() {
                             plane.rowStride, plane.pixelStride, now)
                         val left = points(0)
                         val right = points(1)
+                        val bothMissing = !trackers[0].visible && !trackers[1].visible
                         main.post {
                             if (generation != session) return@post
-                            timers[0].accept(left, now, seconds)
-                            timers[1].accept(right, now, seconds)
+                            round.sample(left, right, now, bothMissing)
                             overlay.refresh()
                         }
                     }

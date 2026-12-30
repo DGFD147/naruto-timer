@@ -16,7 +16,7 @@ data class Slots(val x: Float, val y: Float, val spacing: Float = 16.333334f, va
     }
 }
 
-internal data class Reading(val slots: Slots, val points: Int?, val confidence: Int)
+internal data class Reading(val slots: Slots, val points: Int?, val confidence: Int = 0)
 
 class Detector {
     private val red = IntArray(35)
@@ -36,13 +36,23 @@ class Detector {
     fun read(
         buffer: ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int,
         side: Int, slots: Slots
-    ): Int? {
+    ): Int? = readRow(buffer, width, height, rowStride, pixelStride, side, slots)?.points
+
+    // 只有整排消失才返回 null，局部遮挡时保留位置并将点数标为未知。
+    internal fun readRow(
+        buffer: ByteBuffer, width: Int, height: Int, rowStride: Int, pixelStride: Int,
+        side: Int, slots: Slots
+    ): Reading? {
         val y = (slots.y * height / 576).roundToInt()
-        if (y !in 3 until height - 3 || pixelStride < 3) return null
+        // 无法安全采样时不推断转场。
+        if (y !in 3 until height - 3 || pixelStride < 3) return Reading(slots, null)
+        val halfStep = (slots.spacing * width / 2560).roundToInt()
+        var visible = false
+        var valid = true
         var lit = 0
         for (i in 0 until slots.capacity) {
             val x = (slots.center(i, side) * width / 1280).roundToInt()
-            if (x !in 2 until width - 2) return null
+            if (x !in 2 until width - 2) return Reading(slots, null)
             var n = 0
             for (dy in -3..3) {
                 var p = buffer.position() + (y + dy) * rowStride + (x - 2) * pixelStride
@@ -62,13 +72,32 @@ class Detector {
             when (classify(r, g, b)) {
                 1 -> {
                     // 从外向内连续点亮才有效，中间有空槽通常是特效干扰。
-                    if (lit != i) return null
+                    if (lit != i) valid = false
                     lit++
                 }
-                -1 -> return null
+                -1 -> {
+                    // 单槽被遮挡时继续检查其余槽，避免把局部特效当作换人。
+                    valid = false
+                    continue
+                }
+            }
+            if (!visible) {
+                // 比较槽中心和槽间隙的颜色，纯色转场即使符合空槽颜色也没有轮廓。
+                val gapX = x + if (side == 0) halfStep else -halfStep
+                if (gapX !in 0 until width) return Reading(slots, null)
+                var edges = 0
+                for (dy in -3..3 step 3) {
+                    val p = buffer.position() + (y + dy) * rowStride + gapX * pixelStride
+                    val contrast = maxOf(abs(r - (buffer.get(p).toInt() and 255)),
+                        abs(g - (buffer.get(p + 1).toInt() and 255)),
+                        abs(b - (buffer.get(p + 2).toInt() and 255)))
+                    if (contrast >= 20) edges++
+                }
+                visible = edges >= 2
             }
         }
-        return lit
+        if (!visible) return null
+        return Reading(slots, if (valid) lit else null)
     }
 
     // 两侧共用一块局部特征图，右侧翻转后同样从头像向内搜索。边缘留出轮廓采样距离。
@@ -200,6 +229,8 @@ class Detector {
 
 /** 每侧独立跟踪豆排，所有图像操作都在采样线程完成。 */
 internal class SlotTracker(private val side: Int, private var hint: Slots, private val auto: Boolean) {
+    var visible = false
+        private set
     private var locked: Reading? = if (auto) null else Reading(hint, null, 0)
     private var candidate: Slots? = null
     private var hits = 0
@@ -210,9 +241,12 @@ internal class SlotTracker(private val side: Int, private var hint: Slots, priva
         detector: Detector, buffer: ByteBuffer, width: Int, height: Int,
         rowStride: Int, pixelStride: Int, now: Long
     ): Reading? {
+        // 自动定位尚未锁定时也要检查轮廓，不能把等待复核的时间算作转场。
+        val row = detector.readRow(buffer, width, height, rowStride, pixelStride, side, candidate ?: hint)
+        visible = row != null
         val current = locked
         if (current != null) {
-            val points = detector.read(buffer, width, height, rowStride, pixelStride, side, hint)
+            val points = row?.points
             if (!auto) return current.copy(points = points)
 
             // 短暂特效不改变容量。失效超过半秒时，旧位置的点数不再作为消耗依据。
@@ -246,6 +280,7 @@ internal class SlotTracker(private val side: Int, private var hint: Slots, priva
             candidate = null
             return null
         }
+        visible = true
         // 连续三次位置和容量一致才交给计时器，点数变化不打断定位。
         if (candidate?.matches(found.slots) != true) {
             candidate = found.slots
@@ -259,6 +294,32 @@ internal class SlotTracker(private val side: Int, private var hint: Slots, priva
         lastValid = now
         nextSearch = now + 1000
         return found
+    }
+}
+
+internal class RoundSampler(private val timers: List<Cooldown>, private val seconds: Int) {
+    private var missingSince = -1L
+    private var lastMissing = -1L
+    private var waitingForRound = false
+
+    fun sample(left: Reading?, right: Reading?, now: Long, bothMissing: Boolean = left == null && right == null) {
+        if (bothMissing) {
+            // 同一段转场只清一次，断帧前后的遮挡不能累加。
+            if (waitingForRound) return
+            if (missingSince < 0 || now - lastMissing > 500L) missingSince = now
+            lastMissing = now
+            if (now - missingSince >= 1500L) {
+                timers.forEach { it.resetRound() }
+                waitingForRound = true
+                return
+            }
+        } else {
+            // 任一侧仍有点槽轮廓，即使点数暂时不可读也要中断转场判断。
+            missingSince = -1L
+            waitingForRound = false
+        }
+        timers[0].accept(left, now, seconds)
+        timers[1].accept(right, now, seconds)
     }
 }
 
@@ -291,6 +352,15 @@ class Cooldown {
         if (slots != reading.slots) resetBaseline()
         slots = reading.slots
         sample(reading.points, now, seconds)
+    }
+
+    // 换人后从新点数建立基准，同时取消上一小局的倒计时和就绪提示。
+    internal fun resetRound() {
+        resetBaseline()
+        lastValid = -1L
+        firstSeen = 0L
+        endMs = 0L
+        lengthMs = 0L
     }
 
     fun sample(value: Int?, now: Long, seconds: Int) {

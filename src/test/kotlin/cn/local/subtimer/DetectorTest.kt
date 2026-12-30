@@ -266,6 +266,134 @@ class DetectorTest {
         assertEquals(16004L, timer.endMs)
     }
 
+    @Test fun roundChangeClearsBothTimersAndAllowsFirstSubstitution() {
+        val timers = List(2) { Cooldown() }
+        val round = RoundSampler(timers, 15)
+        fun stable(n: Int, t: Long) = repeat(3) {
+            round.sample(Reading(Slots.default(0), n), Reading(Slots.default(1), n), t + 67 * it)
+        }
+        stable(4, 0)
+        stable(3, 200)
+        for (t in 400L..1800L step 100L) round.sample(null, null, t)
+        round.sample(null, null, 1899)
+        timers.forEach { assertEquals(15200L, it.endMs) }
+        round.sample(null, null, 1900)
+        timers.forEach {
+            assertNull(it.points)
+            assertEquals(0L, it.endMs)
+            assertEquals(0L, it.lengthMs)
+            assertFalse(it.ready(15200))
+        }
+
+        // 开局比上一局少一点也只建立基准，首次真实消耗才开始新的倒计时。
+        stable(2, 2000)
+        timers.forEach { assertEquals(0L, it.endMs) }
+        repeat(3) { round.sample(Reading(Slots.default(0), 2), Reading(Slots.default(1), 1), 2200L + 67 * it) }
+        assertEquals(0L, timers[0].endMs)
+        assertEquals(17200L, timers[1].endMs)
+        for (t in 2400L..4400L step 100L) round.sample(null, null, t)
+        assertEquals(0L, timers[1].endMs)
+    }
+
+    @Test fun autoTrackingDistinguishesObscuredSixSlotsFromRoundChange() {
+        val slots = Slots(196f, 64f, 16f, 6)
+        val trackers = List(2) { SlotTracker(it, Slots.default(it), true) }
+        val timers = List(2) { Cooldown() }
+        val round = RoundSampler(timers, 15)
+        var now = 0L
+        fun play(pixels: ByteBuffer, frames: Int) = repeat(frames) {
+            fun read(side: Int) = trackers[side].sample(detector, pixels, 1280, 576, stride, 4, now)
+            val left = read(0)
+            val right = read(1)
+            round.sample(left, right, now, !trackers[0].visible && !trackers[1].visible)
+            now += 67
+        }
+        play(frame(slots to 6), 10)
+        play(frame(slots to 5), 3)
+        assertEquals(15670L, timers[0].endMs)
+
+        // 末槽被遮挡导致定位失效，但其余槽仍可见，不能累计转场时间。
+        val hidden = frame(slots to 5)
+        for (y in 54..74) for (x in 268..285) hidden.putInt(y * stride + x * 4, 0)
+        play(hidden, 30)
+        assertNull(timers[0].points)
+        assertEquals(15670L, timers[0].endMs)
+        play(frame(), 23)
+        assertEquals(15670L, timers[0].endMs)
+        play(frame(), 1)
+        assertEquals(0L, timers[0].endMs)
+    }
+
+    @Test fun interruptionsAndVisibleEmptySlotsKeepCooldown() {
+        val timers = List(2) { Cooldown() }
+        val round = RoundSampler(timers, 15)
+        val left = Reading(Slots.default(0), 0)
+        val right = Reading(Slots.default(1), 0)
+        repeat(3) { round.sample(left.copy(points = 3), right.copy(points = 3), 67L * it) }
+        repeat(3) { round.sample(left.copy(points = 2), right.copy(points = 2), 200L + 67 * it) }
+        for (t in 400L..1400L step 100L) round.sample(null, null, t)
+        for (t in 1500L..3100L step 100L) round.sample(null, right, t)
+        for (t in 3200L..4800L step 100L) round.sample(left, null, t)
+        for (t in 4900L..6500L step 100L) round.sample(left, right, t)
+        for (t in 6600L..7600L step 100L) round.sample(null, null, t)
+        // 断帧和重建采集不能把两段短遮挡拼成一次转场。
+        for (t in 9600L..10600L step 100L) round.sample(null, null, t)
+        val resumed = RoundSampler(timers, 15)
+        for (t in 10700L..11700L step 100L) resumed.sample(null, null, t)
+        timers.forEach { assertEquals(15200L, it.endMs) }
+    }
+
+    // 用实际像素走完整的识别和转场判断，覆盖左右镜像和行尾填充。
+    private fun sampleScene(mask: Int? = null, background: Int = 0, points: Int? = 2): List<Cooldown> {
+        val detector = Detector()
+        val timers = List(2) { Cooldown() }
+        val round = RoundSampler(timers, 15)
+        val stride = 1280 * 4 + 32
+        val pixels = ByteBuffer.allocate(stride * 68)
+        fun draw(n: Int, hidden: Int? = null) {
+            for (side in 0..1) for (i in 0..3) {
+                val x = Slots.default(side).center(i, side).toInt()
+                val color = when {
+                    i == hidden -> 0xffffffff.toInt()
+                    i < n -> 0x74eeffff
+                    else -> 0x143158ff
+                }
+                for (y in 61..67) for (dx in -3..3) pixels.putInt(y * stride + (x + dx) * 4, color)
+            }
+        }
+        fun play(start: Int, frames: Int) {
+            fun read(side: Int) = detector.readRow(pixels, 1280, 576, stride, 4, side, Slots.default(side))
+            repeat(frames) { round.sample(read(0), read(1), (start + it) * 67L) }
+        }
+        draw(3)
+        play(0, 3)
+        draw(2)
+        play(3, 3)
+        timers.forEach { assertEquals(15201L, it.endMs) }
+        for (p in 0 until pixels.capacity() step 4) pixels.putInt(p, background)
+        if (points != null) draw(points, mask)
+        play(6, 31)
+        return timers
+    }
+
+    @Test fun partialOcclusionKeepsBothCooldowns() {
+        for (slot in 0..3) sampleScene(mask = slot).forEach {
+            assertNull(it.points)
+            assertEquals(15201L, it.endMs)
+        }
+    }
+
+    @Test fun emptySlotsAndSolidBackgroundAreDistinct() {
+        sampleScene(points = 0).forEach {
+            assertEquals(0, it.points)
+            assertEquals(15201L, it.endMs)
+        }
+        for (color in listOf(0x143158ff, 0)) sampleScene(background = color, points = null).forEach {
+            assertNull(it.points)
+            assertEquals(0L, it.endMs)
+        }
+    }
+
     @Test fun bothSidesAndPaddedRows() {
         val pixels = ByteBuffer.allocate(stride * 72)
         val timers = List(2) { Cooldown() }
