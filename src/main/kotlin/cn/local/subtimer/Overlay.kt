@@ -13,10 +13,11 @@ internal fun Context.prefs() = getSharedPreferences("timer", Context.MODE_PRIVAT
 internal val mint = Color.rgb(98, 219, 175)
 
 internal class Layout(prefs: SharedPreferences) {
+    val auto = BooleanArray(2) { prefs.getBoolean("auto$it", true) }
     val slots = Array(2) { i ->
         val default = Slots.default(i)
         Slots(prefs.getFloat("x$i", default.x), prefs.getFloat("y$i", default.y),
-            prefs.getFloat("step$i", default.spacing))
+            prefs.getFloat("step$i", default.spacing), if (prefs.getInt("capacity$i", 4) == 6) 6 else 4)
     }
     val centers = Array(2) { i ->
         PointF(prefs.getFloat("cx$i", if (i == 0) .215f else .785f), prefs.getFloat("cy$i", .29f))
@@ -25,6 +26,7 @@ internal class Layout(prefs: SharedPreferences) {
     fun save(prefs: SharedPreferences) {
         prefs.edit().apply {
             for (i in 0..1) {
+                putBoolean("auto$i", auto[i]).putInt("capacity$i", slots[i].capacity)
                 putFloat("x$i", slots[i].x).putFloat("y$i", slots[i].y).putFloat("step$i", slots[i].spacing)
                 putFloat("cx$i", centers[i].x).putFloat("cy$i", centers[i].y)
             }
@@ -65,9 +67,10 @@ internal class Panel @JvmOverloads constructor(
         paint.textSize = 13f
         paint.color = Color.WHITE
         canvas.drawText(player, 18f, 18f, paint)
-        for (i in 0..3) {
+        val capacity = timer.slots?.capacity ?: 4
+        for (i in 0 until capacity) {
             paint.style = if (i < (timer.points ?: 0)) Paint.Style.FILL else Paint.Style.STROKE
-            canvas.drawCircle(12f + 9f * i, 30f, 2.7f, paint)
+            canvas.drawCircle(12f + (if (capacity == 6) 7f else 9f) * i, 30f, 2.7f, paint)
         }
         paint.style = Paint.Style.FILL
         paint.color = color
@@ -86,7 +89,7 @@ internal class Panel @JvmOverloads constructor(
         val fraction = when {
             ms > 0 -> ms.toFloat() / timer.lengthMs
             ready -> 1f
-            else -> (timer.points ?: 0) / 4f
+            else -> (timer.points ?: 0).toFloat() / capacity
         }
         paint.color = 0x44ffffff
         canvas.drawRoundRect(9f, 40f, 123f, 43f, 1.5f, 1.5f, paint)
@@ -130,6 +133,10 @@ internal class Overlay(private val context: Context, private val timers: List<Co
         clear()
         if (width <= height) return
         val layout = Layout(prefs)
+        val detected = Array(2) { i -> timers[i].slots ?: layout.slots[i] }
+        for (i in 0..1) {
+            if (layout.auto[i]) layout.slots[i] = detected[i]
+        }
         val w = (width * .124f * prefs.getInt("size", 100) / 100).roundToInt()
         val h = (w * 50f / 132).roundToInt()
         val opacity = prefs.getInt("opacity", 75) / 100f
@@ -160,7 +167,7 @@ internal class Overlay(private val context: Context, private val timers: List<Co
             }
             override fun onDraw(canvas: Canvas) {
                 layout.slots.forEachIndexed { i, slots ->
-                    for (j in 0..3) {
+                    for (j in 0 until slots.capacity) {
                         canvas.drawCircle(slots.center(j, i) * width / 1280, slots.y * height / 576,
                             width * .0055f, pen)
                     }
@@ -184,20 +191,48 @@ internal class Overlay(private val context: Context, private val timers: List<Co
             }
         }
         var selected = 0
-        drag(guides, { x -> selected = if (x < width / 2) 0 else 1 }) { dx, dy ->
+        val tools = LinearLayout(context).apply { setBackgroundColor(0xed181a1d.toInt()) }
+        fun button(label: String, action: Button.() -> Unit): Button {
+            return Button(context, null, android.R.attr.borderlessButtonStyle).apply {
+                text = label
+                setTextColor(mint)
+                setOnClickListener { action() }
+                tools.addView(this)
+            }
+        }
+        fun modeLabel(): String {
+            val mode = when {
+                layout.auto[selected] -> "自动识别"
+                layout.slots[selected].capacity == 4 -> "锁定四豆"
+                else -> "锁定六豆"
+            }
+            return "${selected + 1}P $mode"
+        }
+        val mode = button(modeLabel()) {
+            val slot = layout.slots[selected]
+            when {
+                layout.auto[selected] -> {
+                    layout.auto[selected] = false
+                    layout.slots[selected] = slot.copy(capacity = 4)
+                }
+                slot.capacity == 4 -> layout.slots[selected] = slot.copy(capacity = 6)
+                else -> {
+                    layout.auto[selected] = true
+                    layout.slots[selected] = detected[selected]
+                }
+            }
+            text = modeLabel()
+            position()
+        }
+        drag(guides, { x ->
+            selected = if (x < width / 2) 0 else 1
+            mode.text = modeLabel()
+        }) { dx, dy ->
             val slot = layout.slots[selected]
             val low = if (selected == 0) 12f else 740f
             layout.slots[selected] = slot.copy(x = (slot.x + dx * 1280 / width).coerceIn(low, low + 528),
                 y = (slot.y + dy * 576 / height).coerceIn(12f, 172f))
             position()
-        }
-        val tools = LinearLayout(context).apply { setBackgroundColor(0xed181a1d.toInt()) }
-        fun button(label: String, action: () -> Unit) {
-            tools.addView(Button(context, null, android.R.attr.borderlessButtonStyle).apply {
-                text = label
-                setTextColor(mint)
-                setOnClickListener { action() }
-            })
         }
         fun spacing(delta: Float) {
             val s = layout.slots[selected]
@@ -208,12 +243,14 @@ internal class Overlay(private val context: Context, private val timers: List<Co
         button("间距 +") { spacing(.5f) }
         button("重置") {
             for (i in 0..1) {
+                layout.auto[i] = true
                 layout.slots[i] = Slots.default(i)
                 layout.centers[i].set(if (i == 0) .215f else .785f, .29f)
             }
+            mode.text = modeLabel()
             position()
         }
-        button("取消", finish)
+        button("取消") { finish() }
         button("保存") { layout.save(prefs); finish() }
         editor.addView(tools, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             .apply { bottomMargin = context.dp(20) })

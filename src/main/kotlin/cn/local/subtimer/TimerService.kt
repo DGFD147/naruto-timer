@@ -158,14 +158,18 @@ class TimerService : Service() {
                 existing.resize(1280, height, dpi)
                 existing.surface = source.surface
             }
-            sampleFrames(source, Layout(prefs()).slots, prefs().getInt("seconds", 15), generation)
+            sampleFrames(source, Layout(prefs()), prefs().getInt("seconds", 15), generation)
         } catch (_: RuntimeException) {
             fail("无法显示悬浮窗或采集横屏画面，请检查权限后重试")
         }
     }
 
-    private fun sampleFrames(source: ImageReader, slots: Array<Slots>, seconds: Int, session: Int) {
-        // 只分析最新帧；所有图像都在采样线程关闭，主线程只接收点数和单调时间。
+    private fun sampleFrames(source: ImageReader, layout: Layout, seconds: Int, session: Int) {
+        val trackers = Array(2) { i ->
+            val hint = if (layout.auto[i]) timers[i].slots ?: layout.slots[i] else layout.slots[i]
+            SlotTracker(i, hint, layout.auto[i])
+        }
+        // 只分析最新帧；所有图像都在采样线程关闭，主线程只接收读数和单调时间。
         source.setOnImageAvailableListener(object : ImageReader.OnImageAvailableListener {
             private var nextSample = 0L
             override fun onImageAvailable(reader: ImageReader) {
@@ -176,14 +180,14 @@ class TimerService : Service() {
                         // 保留相邻帧的时间余量，避免在 60 Hz 下每次都多等一帧。
                         nextSample = if (now - nextSample >= 66L) now + 66L else nextSample + 66L
                         val plane = image.planes[0]
-                        fun points(i: Int) = detector.read(plane.buffer, image.width, image.height,
-                            plane.rowStride, plane.pixelStride, i, slots[i])
+                        fun points(i: Int) = trackers[i].sample(detector, plane.buffer, image.width, image.height,
+                            plane.rowStride, plane.pixelStride, now)
                         val left = points(0)
                         val right = points(1)
                         main.post {
                             if (generation != session) return@post
-                            timers[0].sample(left, now, seconds)
-                            timers[1].sample(right, now, seconds)
+                            timers[0].accept(left, now, seconds)
+                            timers[1].accept(right, now, seconds)
                             overlay.refresh()
                         }
                     }
